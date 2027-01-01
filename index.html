@@ -1172,6 +1172,27 @@
     color: var(--text-secondary);
     margin-top: 2px;
   }
+  .media-doc { cursor: pointer; }
+  .doc-actions {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    flex-shrink: 0;
+  }
+  .doc-action-btn {
+    width: 30px;
+    height: 30px;
+    border-radius: 50%;
+    display: grid;
+    place-items: center;
+    color: var(--text-secondary);
+    transition: background var(--transition), color var(--transition);
+    flex-shrink: 0;
+  }
+  .doc-action-btn:hover {
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
 
   .media-loading {
     width: 220px;
@@ -1484,6 +1505,85 @@
     border-radius: 6px;
     box-shadow: var(--shadow-lg);
     object-fit: contain;
+  }
+  .lb-doc-wrap {
+    width: min(92vw, 980px);
+    height: min(76vh, 820px);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    align-items: center;
+    justify-content: center;
+  }
+  .lb-doc-frame {
+    width: 100%;
+    flex: 1;
+    min-height: 0;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: 8px;
+    background: #fff;
+    box-shadow: var(--shadow-lg);
+  }
+  .lb-doc-text {
+    width: 100%;
+    flex: 1;
+    min-height: 0;
+    margin: 0;
+    padding: 16px 18px;
+    overflow: auto;
+    -webkit-overflow-scrolling: touch;
+    background: var(--bg-sidebar);
+    color: var(--text-primary);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: 8px;
+    font-family: var(--font-mono);
+    font-size: 12.5px;
+    line-height: 1.5;
+    white-space: pre-wrap;
+    word-break: break-word;
+    box-shadow: var(--shadow-lg);
+  }
+  .lb-doc-bar {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 8px;
+  }
+  .lb-doc-card {
+    max-width: 420px;
+    width: min(90vw, 420px);
+    padding: 28px 24px;
+    border-radius: 14px;
+    background: var(--bg-sidebar);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    text-align: center;
+    box-shadow: var(--shadow-lg);
+    color: var(--text-primary);
+  }
+  .lb-doc-card .doc-icon {
+    width: 56px;
+    height: 64px;
+    font-size: 13px;
+    margin: 0 auto 14px;
+    border-radius: 10px;
+  }
+  .lb-doc-card-title {
+    font-size: 16px;
+    font-weight: 600;
+    word-break: break-word;
+    margin-bottom: 6px;
+  }
+  .lb-doc-card-meta {
+    font-size: 12.5px;
+    color: var(--text-secondary);
+    margin-bottom: 18px;
+    line-height: 1.45;
+  }
+  .lb-doc-card-actions {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 8px;
   }
 
   .lb-nav {
@@ -1906,6 +2006,9 @@
     </div>
     <div class="lb-actions">
       <button class="btn btn-secondary btn-sm" id="lbJumpBtn" title="Jump to this message in chat">Jump to message</button>
+      <button class="icon-btn" id="lbShareBtn" title="Share file" aria-label="Share">
+        <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8"/><polyline points="16 6 12 2 8 6"/><line x1="12" y1="2" x2="12" y2="15"/></svg>
+      </button>
       <a class="icon-btn" id="lbDownloadBtn" download title="Download file" aria-label="Download">
         <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
       </a>
@@ -3079,6 +3182,81 @@
     return item.urlPromise;
   }
 
+  async function resolveMediaBlob(chat, mediaKey, fileName) {
+    if (!mediaKey || !chat.media) return null;
+    const item = chat.media.get(mediaKey);
+    if (!item) return null;
+    const mime = getMime(fileName || mediaKey);
+    let blob = null;
+    if (item.kind === 'file') {
+      blob = item.file;
+    } else if (item.kind === 'blob') {
+      blob = item.blob;
+    } else if (item.kind === 'zip') {
+      blob = await runWithReadSlot(() => item.zipReader.readBlob(item.entry));
+    }
+    if (!blob) return null;
+    if (mime && mime !== 'application/octet-stream' && blob.type !== mime) {
+      return blob.slice(0, blob.size, mime);
+    }
+    return blob;
+  }
+
+  function makeShareFile(blob, fileName) {
+    const safeName = fileName || 'document';
+    const mime = (blob && blob.type && blob.type !== 'application/octet-stream')
+      ? blob.type
+      : getMime(safeName);
+    return new File([blob], safeName, { type: mime });
+  }
+
+  async function sharePreparedFile(file, fallbackUrl) {
+    if (!file) return false;
+    if (navigator.share) {
+      const shareData = { files: [file], title: file.name };
+      const canShareFiles = !navigator.canShare || navigator.canShare({ files: [file] });
+      if (canShareFiles) {
+        try {
+          await navigator.share(shareData);
+          return true;
+        } catch (err) {
+          if (err && err.name === 'AbortError') return true;
+          if (err && err.name === 'NotAllowedError') {
+            toast('Tap Share in preview to open the share sheet.', { duration: 3200 });
+            return false;
+          }
+          console.warn('navigator.share failed:', err);
+        }
+      }
+    }
+    if (fallbackUrl) {
+      const a = document.createElement('a');
+      a.href = fallbackUrl;
+      a.download = file.name;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      toast('Sharing isn\'t supported in this browser — downloaded instead.', { duration: 3200 });
+      return true;
+    }
+    toast('Sharing isn\'t supported in this browser — use Download instead.', { duration: 3200 });
+    return false;
+  }
+
+  async function shareMediaItem(chat, mediaKey, fileName, { openPreviewOnBlocked = false, msgIndex = -1 } = {}) {
+    const blob = await resolveMediaBlob(chat, mediaKey, fileName);
+    if (!blob) {
+      toast('Unable to load file for sharing.');
+      return;
+    }
+    const url = await resolveMediaUrl(chat, mediaKey);
+    const file = makeShareFile(blob, fileName);
+    const ok = await sharePreparedFile(file, url);
+    if (!ok && openPreviewOnBlocked && msgIndex >= 0) {
+      openLightboxForDoc(msgIndex);
+    }
+  }
+
   function revokeChatUrls(chat) {
     if (!chat || !chat.media) return;
     const prefix = chat.id + '::';
@@ -3930,30 +4108,55 @@
       return container;
     }
 
-    // Document card
-    const a = document.createElement('a');
-    a.className = 'media-doc';
-    a.href = '#';
-    a.download = msg.mediaName || 'document';
+    // Document card (tap to view in-app, plus inline Share & Download buttons)
+    const card = document.createElement('div');
+    card.className = 'media-doc';
+    card.setAttribute('role', 'button');
+    card.setAttribute('tabindex', '0');
     const ext = getExt(msg.mediaName || '').slice(0, 4) || 'FILE';
-    a.innerHTML = `
+    const sizeText = formatBytes(info ? info.size : 0) || 'Document';
+    card.innerHTML = `
       <div class="doc-icon">${escapeHtml(ext)}</div>
       <div class="doc-info">
         <div class="doc-name">${escapeHtml(msg.mediaName || 'Document')}</div>
-        <div class="doc-meta">${escapeHtml(formatBytes(info ? info.size : 0) || 'Document')} · Click to download</div>
+        <div class="doc-meta">${escapeHtml(sizeText)} · Tap to view</div>
       </div>
-      <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+      <div class="doc-actions">
+        <button type="button" class="doc-action-btn doc-share-btn" title="Share document" aria-label="Share document">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8"/><polyline points="16 6 12 2 8 6"/><line x1="12" y1="2" x2="12" y2="15"/></svg>
+        </button>
+        <a class="doc-action-btn doc-dl-btn" href="#" download="${escapeHtml(msg.mediaName || 'document')}" title="Download document" aria-label="Download document">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+        </a>
+      </div>
     `;
-    a.addEventListener('click', async (e) => {
-      if (a.getAttribute('href') === '#') {
+    const openDoc = () => openLightboxForDoc(msg.index);
+    card.addEventListener('click', openDoc);
+    card.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        openDoc();
+      }
+    });
+    card.querySelector('.doc-share-btn').addEventListener('click', (e) => {
+      e.stopPropagation();
+      shareMediaItem(chat, msg.mediaKey, msg.mediaName || 'document', {
+        openPreviewOnBlocked: true,
+        msgIndex: msg.index
+      });
+    });
+    const dlLink = card.querySelector('.doc-dl-btn');
+    dlLink.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      if (dlLink.getAttribute('href') === '#') {
         e.preventDefault();
         const url = await resolveMediaUrl(chat, msg.mediaKey);
         if (!url) return;
-        a.href = url;
-        a.click();
+        dlLink.href = url;
+        dlLink.click();
       }
     });
-    return a;
+    return card;
   }
 
   function stopActiveAudio() {
@@ -4375,17 +4578,35 @@
             </div>
           </div>
           <div class="gli-actions">
-            ${(item.kind === 'photo' || item.kind === 'video') && item.mediaKey
-              ? `<button class="btn btn-secondary btn-sm gli-open-btn">Preview</button>` : ''}
+            ${(item.kind === 'photo' || item.kind === 'video' || item.kind === 'doc') && item.mediaKey
+              ? `<button class="btn btn-secondary btn-sm gli-open-btn">${item.kind === 'doc' ? 'View' : 'Preview'}</button>` : ''}
+            ${item.kind === 'doc' && item.mediaKey
+              ? `<button class="btn btn-secondary btn-sm gli-share-btn">Share</button>` : ''}
             <button class="btn btn-secondary btn-sm gli-jump-btn">Jump to message</button>
           </div>
         `;
         const openBtn = card.querySelector('.gli-open-btn');
         if (openBtn) {
           openBtn.addEventListener('click', () => {
-            const visualList = items.filter(x => x.mediaKey && (x.kind === 'photo' || x.kind === 'video'));
-            const idx = visualList.findIndex(x => x.msgIndex === item.msgIndex);
-            if (idx >= 0) openLightbox(visualList, idx);
+            if (item.kind === 'doc') {
+              const docList = items.filter(x => x.mediaKey && x.kind === 'doc');
+              const idx = docList.findIndex(x => x.msgIndex === item.msgIndex);
+              if (idx >= 0) openLightbox(docList, idx);
+            } else {
+              const visualList = items.filter(x => x.mediaKey && (x.kind === 'photo' || x.kind === 'video'));
+              const idx = visualList.findIndex(x => x.msgIndex === item.msgIndex);
+              if (idx >= 0) openLightbox(visualList, idx);
+            }
+          });
+        }
+        const shareBtn = card.querySelector('.gli-share-btn');
+        if (shareBtn) {
+          shareBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            shareMediaItem(chat, item.mediaKey, item.mediaName || 'document', {
+              openPreviewOnBlocked: true,
+              msgIndex: item.msgIndex
+            });
           });
         }
         card.querySelector('.gli-jump-btn').addEventListener('click', (e) => {
@@ -4423,6 +4644,14 @@
     if (idx >= 0) openLightbox(visualList, idx);
   }
 
+  function openLightboxForDoc(msgIndex) {
+    const chat = getActiveChat();
+    if (!chat) return;
+    const docList = chat.mediaItems.filter(m => m.mediaKey && m.type === 'doc');
+    const idx = docList.findIndex(m => m.msgIndex === msgIndex);
+    if (idx >= 0) openLightbox(docList, idx);
+  }
+
   async function openLightbox(items, idx) {
     const chat = getActiveChat();
     if (!chat || !items.length) return;
@@ -4432,10 +4661,16 @@
     await renderLightboxSlide();
   }
 
+  const TEXT_PREVIEW_EXTS = new Set(['txt', 'csv', 'json', 'md', 'log', 'xml', 'vcf', 'yaml', 'yml', 'ini', 'conf', 'html', 'htm', 'js', 'css', 'py']);
+
   async function renderLightboxSlide() {
     const chat = getActiveChat();
     const item = state.lbItems[state.lbIndex];
     if (!chat || !item) return;
+
+    const slideToken = (state.lbSlideToken = (state.lbSlideToken || 0) + 1);
+    state.lbCurrentFile = null;
+    state.lbCurrentUrl = null;
 
     const msg = chat.messages[item.msgIndex];
     $('lbSender').textContent = item.sender || 'Unknown';
@@ -4447,15 +4682,25 @@
     const container = $('lbMediaContainer');
     container.innerHTML = `<div class="spinner" style="width:28px;height:28px"></div>`;
 
-    const url = await resolveMediaUrl(chat, item.mediaKey);
+    const fileName = item.mediaName || 'attachment';
+    const [url, blob] = await Promise.all([
+      resolveMediaUrl(chat, item.mediaKey),
+      resolveMediaBlob(chat, item.mediaKey, fileName)
+    ]);
+    if (state.lbSlideToken !== slideToken) return;
     if (!url) {
       container.innerHTML = `<div style="color:#fff">Unable to load media</div>`;
       return;
     }
 
+    state.lbCurrentUrl = url;
+    if (blob) {
+      state.lbCurrentFile = makeShareFile(blob, fileName);
+    }
+
     const dl = $('lbDownloadBtn');
     dl.href = url;
-    dl.download = item.mediaName || 'media';
+    dl.download = fileName;
 
     const type = item.type || item.kind;
     if (type === 'video') {
@@ -4468,18 +4713,103 @@
       vid.setAttribute('webkit-playsinline', '');
       container.innerHTML = '';
       container.appendChild(vid);
-    } else {
-      const img = document.createElement('img');
-      img.src = url;
-      img.alt = item.mediaName || 'Photo';
-      container.innerHTML = '';
-      container.appendChild(img);
+      return;
     }
+    if (type === 'doc') {
+      const ext = (getExt(fileName) || '').toLowerCase();
+      const badge = ext.slice(0, 4).toUpperCase() || 'FILE';
+      const sizeStr = formatBytes((blob && blob.size) || 0) || 'Document';
+
+      if (ext === 'pdf') {
+        const wrap = document.createElement('div');
+        wrap.className = 'lb-doc-wrap';
+        const frame = document.createElement('iframe');
+        frame.className = 'lb-doc-frame';
+        frame.src = url;
+        frame.title = fileName;
+        const bar = document.createElement('div');
+        bar.className = 'lb-doc-bar';
+        bar.innerHTML = `
+          <a class="btn btn-primary btn-sm" href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">Open Full PDF</a>
+          <button type="button" class="btn btn-secondary btn-sm lb-inline-share">Share</button>
+        `;
+        bar.querySelector('.lb-inline-share').addEventListener('click', () => {
+          sharePreparedFile(state.lbCurrentFile, state.lbCurrentUrl);
+        });
+        wrap.append(frame, bar);
+        container.innerHTML = '';
+        container.appendChild(wrap);
+        return;
+      }
+
+      if (TEXT_PREVIEW_EXTS.has(ext) && blob) {
+        let text = '';
+        try {
+          const maxBytes = 512 * 1024;
+          const sliced = blob.size > maxBytes ? blob.slice(0, maxBytes) : blob;
+          text = typeof sliced.text === 'function'
+            ? await sliced.text()
+            : new TextDecoder('utf-8').decode(await readBlobAsArrayBuffer(sliced));
+          if (blob.size > maxBytes) {
+            text += '\n\n… (preview truncated at 512 KB — tap Open or Share to view the full file)';
+          }
+        } catch (_) {
+          text = 'Unable to preview this text file inline.';
+        }
+        if (state.lbSlideToken !== slideToken) return;
+        const wrap = document.createElement('div');
+        wrap.className = 'lb-doc-wrap';
+        const pre = document.createElement('pre');
+        pre.className = 'lb-doc-text';
+        pre.textContent = text;
+        const bar = document.createElement('div');
+        bar.className = 'lb-doc-bar';
+        bar.innerHTML = `
+          <a class="btn btn-primary btn-sm" href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">Open</a>
+          <button type="button" class="btn btn-secondary btn-sm lb-inline-share">Share</button>
+        `;
+        bar.querySelector('.lb-inline-share').addEventListener('click', () => {
+          sharePreparedFile(state.lbCurrentFile, state.lbCurrentUrl);
+        });
+        wrap.append(pre, bar);
+        container.innerHTML = '';
+        container.appendChild(wrap);
+        return;
+      }
+
+      // Rich card for Office / binary documents (e.g. .docx, .xlsx, .pptx)
+      const card = document.createElement('div');
+      card.className = 'lb-doc-card';
+      card.innerHTML = `
+        <div class="doc-icon">${escapeHtml(badge)}</div>
+        <div class="lb-doc-card-title">${escapeHtml(fileName)}</div>
+        <div class="lb-doc-card-meta">${escapeHtml(sizeStr)}<br>Tap <strong>Share</strong> to preview in Quick Look, save to Files, or send to another app without downloading separately.</div>
+        <div class="lb-doc-card-actions">
+          <button type="button" class="btn btn-primary btn-sm lb-card-share">Share / Quick Look</button>
+          <a class="btn btn-secondary btn-sm" href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">Open</a>
+          <a class="btn btn-secondary btn-sm" href="${escapeHtml(url)}" download="${escapeHtml(fileName)}">Download</a>
+        </div>
+      `;
+      card.querySelector('.lb-card-share').addEventListener('click', () => {
+        sharePreparedFile(state.lbCurrentFile, state.lbCurrentUrl);
+      });
+      container.innerHTML = '';
+      container.appendChild(card);
+      return;
+    }
+
+    const img = document.createElement('img');
+    img.src = url;
+    img.alt = fileName;
+    container.innerHTML = '';
+    container.appendChild(img);
   }
 
   function closeLightbox() {
     const vid = $('lbMediaContainer').querySelector('video');
     if (vid) vid.pause();
+    state.lbCurrentFile = null;
+    state.lbCurrentUrl = null;
     $('lbMediaContainer').innerHTML = '';
     $('lightbox').classList.remove('open');
   }
@@ -4677,6 +5007,13 @@
   });
 
   // Lightbox controls
+  $('lbShareBtn').addEventListener('click', () => {
+    if (state.lbCurrentFile) {
+      sharePreparedFile(state.lbCurrentFile, state.lbCurrentUrl);
+    } else {
+      toast('Still loading file — please try again in a moment.');
+    }
+  });
   $('lbCloseBtn').addEventListener('click', closeLightbox);
   $('lbStage').addEventListener('click', (e) => {
     if (e.target === $('lbStage')) closeLightbox();
