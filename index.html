@@ -1850,7 +1850,7 @@
     </div>
 
     <div class="sidebar-footer">
-      <span class="privacy-dot">In-memory only · No uploads</span>
+      <span class="privacy-dot">Saved locally · No uploads</span>
       <span id="memoryInfo">0 chats</span>
     </div>
   </aside>
@@ -3149,6 +3149,235 @@
     lazyObserver.observe(el);
   }
 
+  /* ============================================================
+     Local Persistence (IndexedDB — 100% On-Device, Zero Uploads)
+  ============================================================ */
+  const ChatStorage = (() => {
+    const DB_NAME = 'wa_chat_viewer_db';
+    const DB_VERSION = 1;
+    let dbPromise = null;
+
+    function open() {
+      if (typeof indexedDB === 'undefined') {
+        return Promise.reject(new Error('IndexedDB unavailable'));
+      }
+      if (dbPromise) return dbPromise;
+      dbPromise = new Promise((resolve, reject) => {
+        const req = indexedDB.open(DB_NAME, DB_VERSION);
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          if (!db.objectStoreNames.contains('chats')) {
+            db.createObjectStore('chats', { keyPath: 'id' });
+          }
+          if (!db.objectStoreNames.contains('media')) {
+            const ms = db.createObjectStore('media', { keyPath: 'id' });
+            ms.createIndex('byChat', 'chatId', { unique: false });
+          }
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => {
+          dbPromise = null;
+          reject(req.error || new Error('Failed to open IndexedDB'));
+        };
+      });
+      return dbPromise;
+    }
+
+    function reqPromise(req) {
+      return new Promise((resolve, reject) => {
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+    }
+
+    async function getMediaBlob(chatId, key) {
+      const db = await open();
+      const tx = db.transaction('media', 'readonly');
+      const rec = await reqPromise(tx.objectStore('media').get(`${chatId}::${key}`));
+      return rec ? rec.blob : null;
+    }
+
+    async function putMediaRecord(chatId, key, blob) {
+      const db = await open();
+      return new Promise((resolve, reject) => {
+        const tx = db.transaction('media', 'readwrite');
+        tx.objectStore('media').put({
+          id: `${chatId}::${key}`,
+          chatId,
+          key,
+          blob,
+          size: blob.size || 0,
+          mime: blob.type || getMime(key)
+        });
+        tx.oncomplete = () => resolve(true);
+        tx.onerror = () => reject(tx.error);
+        tx.onabort = () => reject(tx.error || new Error('Transaction aborted'));
+      });
+    }
+
+    async function saveChatMeta(chat) {
+      const db = await open();
+      const mediaKeys = [];
+      if (chat.media) {
+        for (const [key, item] of chat.media.entries()) {
+          mediaKeys.push({
+            key,
+            size: item.size || 0,
+            mime: getMime(key)
+          });
+        }
+      }
+      const record = {
+        id: chat.id,
+        name: chat.name,
+        messages: chat.messages,
+        participants: chat.participants,
+        isGroup: chat.isGroup,
+        mediaItems: chat.mediaItems,
+        linkItems: chat.linkItems,
+        me: chat.me,
+        lastTs: chat.lastTs,
+        lastPreview: chat.lastPreview,
+        color: chat.color,
+        mediaKeys
+      };
+      return new Promise((resolve, reject) => {
+        const tx = db.transaction('chats', 'readwrite');
+        tx.objectStore('chats').put(record);
+        tx.oncomplete = () => resolve(true);
+        tx.onerror = () => reject(tx.error);
+        tx.onabort = () => reject(tx.error || new Error('Transaction aborted'));
+      });
+    }
+
+    async function saveChatWithMedia(chat) {
+      // Save chat metadata & messages first so the chat itself persists immediately
+      await saveChatMeta(chat);
+      let quotaHit = false;
+      if (chat.media && chat.media.size > 0) {
+        for (const [key, item] of chat.media.entries()) {
+          try {
+            let blob = null;
+            if (item.kind === 'file') {
+              blob = item.file;
+            } else if (item.kind === 'blob') {
+              blob = item.blob;
+            } else if (item.kind === 'zip') {
+              blob = await item.zipReader.readBlob(item.entry);
+            } else if (item.kind === 'idb') {
+              continue; // Already persisted
+            }
+            if (blob) {
+              await putMediaRecord(chat.id, key, blob);
+              item.size = blob.size || item.size || 0;
+            }
+          } catch (err) {
+            if (err && (err.name === 'QuotaExceededError' || /quota/i.test(err.message || ''))) {
+              quotaHit = true;
+              break;
+            }
+            console.warn('Failed to persist media item:', key, err);
+          }
+        }
+      }
+      return { quotaHit };
+    }
+
+    async function updateChatMe(chatId, me) {
+      try {
+        const db = await open();
+        const tx = db.transaction('chats', 'readwrite');
+        const store = tx.objectStore('chats');
+        const rec = await reqPromise(store.get(chatId));
+        if (rec) {
+          rec.me = me;
+          store.put(rec);
+        }
+        await new Promise((resolve, reject) => {
+          tx.oncomplete = resolve;
+          tx.onerror = () => reject(tx.error);
+        });
+      } catch (err) {
+        console.warn('Failed to update persisted sender:', err);
+      }
+    }
+
+    async function loadAllChats() {
+      const db = await open();
+      const tx = db.transaction('chats', 'readonly');
+      const records = await reqPromise(tx.objectStore('chats').getAll());
+      if (!records || !records.length) return [];
+      return records.map(rec => {
+        const media = new Map();
+        if (Array.isArray(rec.mediaKeys)) {
+          for (const mk of rec.mediaKeys) {
+            media.set(mk.key, {
+              kind: 'idb',
+              chatId: rec.id,
+              key: mk.key,
+              size: mk.size || 0,
+              mime: mk.mime || getMime(mk.key),
+              url: null,
+              urlPromise: null
+            });
+          }
+        }
+        return {
+          id: rec.id,
+          name: rec.name,
+          messages: rec.messages || [],
+          participants: rec.participants || [],
+          isGroup: !!rec.isGroup,
+          mediaItems: rec.mediaItems || [],
+          linkItems: rec.linkItems || [],
+          media,
+          me: rec.me || '',
+          lastTs: rec.lastTs || 0,
+          lastPreview: rec.lastPreview || 'No messages',
+          color: rec.color || getAvatarColor(rec.name || 'Chat')
+        };
+      });
+    }
+
+    async function deleteChat(chatId) {
+      try {
+        const db = await open();
+        await new Promise((resolve, reject) => {
+          const tx = db.transaction(['chats', 'media'], 'readwrite');
+          tx.objectStore('chats').delete(chatId);
+          const idx = tx.objectStore('media').index('byChat');
+          const keyReq = idx.getAllKeys(chatId);
+          keyReq.onsuccess = () => {
+            const keys = keyReq.result || [];
+            const ms = tx.objectStore('media');
+            for (const k of keys) ms.delete(k);
+          };
+          tx.oncomplete = resolve;
+          tx.onerror = () => reject(tx.error);
+        });
+      } catch (err) {
+        console.warn('Failed to delete persisted chat:', err);
+      }
+    }
+
+    async function clearAll() {
+      try {
+        const db = await open();
+        await new Promise((resolve, reject) => {
+          const tx = db.transaction(['chats', 'media'], 'readwrite');
+          tx.objectStore('chats').clear();
+          tx.objectStore('media').clear();
+          tx.oncomplete = resolve;
+          tx.onerror = () => reject(tx.error);
+        });
+      } catch (err) {
+        console.warn('Failed to clear persisted chats:', err);
+      }
+    }
+
+    return { open, getMediaBlob, saveChatMeta, saveChatWithMedia, updateChatMe, loadAllChats, deleteChat, clearAll };
+  })();
+
   async function resolveMediaUrl(chat, mediaKey) {
     if (!mediaKey || !chat.media) return null;
     const item = chat.media.get(mediaKey);
@@ -3169,6 +3398,8 @@
         blob = await item.zipReader.readBlob(item.entry);
       } else if (item.kind === 'blob') {
         blob = item.blob;
+      } else if (item.kind === 'idb') {
+        blob = await ChatStorage.getMediaBlob(item.chatId, item.key);
       }
       if (!blob) return null;
       item.size = blob.size;
@@ -3194,6 +3425,8 @@
       blob = item.blob;
     } else if (item.kind === 'zip') {
       blob = await runWithReadSlot(() => item.zipReader.readBlob(item.entry));
+    } else if (item.kind === 'idb') {
+      blob = await runWithReadSlot(() => ChatStorage.getMediaBlob(item.chatId, item.key));
     }
     if (!blob) return null;
     if (mime && mime !== 'application/octet-stream' && blob.type !== mime) {
@@ -3438,7 +3671,7 @@
     else if (parsed.participants.length === 2) defaultMe = parsed.participants[1];
 
     return {
-      id: 'chat_' + (state.nextId++),
+      id: 'chat_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 7) + '_' + (state.nextId++),
       name,
       messages: msgs,
       participants: parsed.participants,
@@ -3469,6 +3702,7 @@
     const loader = toast('Importing WhatsApp chat export(s)...', { loading: true });
     let importedCount = 0;
     let firstNewId = null;
+    const newlyImported = [];
 
     try {
       const { zips, folderGroups } = await groupFilesIntoChats(fileRecords);
@@ -3477,6 +3711,7 @@
         try {
           const chat = await importZipFile(zf);
           state.chats.push(chat);
+          newlyImported.push(chat);
           if (!firstNewId) firstNewId = chat.id;
           importedCount++;
         } catch (err) {
@@ -3490,6 +3725,7 @@
           const chats = await importFolderGroup(fg);
           for (const chat of chats) {
             state.chats.push(chat);
+            newlyImported.push(chat);
             if (!firstNewId) firstNewId = chat.id;
             importedCount++;
           }
@@ -3505,7 +3741,25 @@
         selectChat(firstNewId);
       }
       if (importedCount > 0) {
-        toast(`Imported ${importedCount} chat${importedCount > 1 ? 's' : ''}`);
+        toast(`Imported ${importedCount} chat${importedCount > 1 ? 's' : ''} · Saving locally...`, { duration: 2400 });
+        // Persist in background so chat opens immediately
+        (async () => {
+          let quotaHit = false;
+          for (const chat of newlyImported) {
+            try {
+              const res = await ChatStorage.saveChatWithMedia(chat);
+              if (res && res.quotaHit) quotaHit = true;
+            } catch (err) {
+              console.warn('Failed to save chat locally:', err);
+              if (err && (err.name === 'QuotaExceededError' || /quota/i.test(err.message || ''))) {
+                quotaHit = true;
+              }
+            }
+          }
+          if (quotaHit) {
+            toast('Storage limit reached — messages saved, but some large media may need re-importing after closing.', { duration: 5000 });
+          }
+        })();
       } else {
         toast('No valid WhatsApp .txt or .zip chat found', { duration: 3500 });
       }
@@ -3671,9 +3925,11 @@
     if (idx < 0) return;
     revokeChatUrls(state.chats[idx]);
     state.chats.splice(idx, 1);
+    ChatStorage.deleteChat(chatId);
 
     if (state.activeChatId === chatId) {
       state.activeChatId = null;
+      try { localStorage.removeItem('wa_viewer_active_chat'); } catch (_) {}
       $('chatView').classList.remove('visible');
       $('welcome').style.display = '';
       $('app').classList.remove('chat-open');
@@ -3687,13 +3943,15 @@
     for (const c of state.chats) revokeChatUrls(c);
     state.chats = [];
     state.activeChatId = null;
+    try { localStorage.removeItem('wa_viewer_active_chat'); } catch (_) {}
+    ChatStorage.clearAll();
     $('chatView').classList.remove('visible');
     $('welcome').style.display = '';
     $('app').classList.remove('chat-open');
     closeDrawer();
     closeSearch();
     renderSidebar();
-    toast('All chats cleared from memory');
+    toast('All saved chats cleared from this device');
   }
 
   /* ============================================================
@@ -3702,6 +3960,7 @@
   function selectChat(chatId) {
     const chat = state.chats.find(c => c.id === chatId);
     if (!chat) return;
+    try { localStorage.setItem('wa_viewer_active_chat', chatId); } catch (_) {}
     stopActiveAudio();
     state.activeChatId = chatId;
 
@@ -4915,6 +5174,7 @@
     const chat = getActiveChat();
     if (!chat) return;
     chat.me = e.target.value;
+    ChatStorage.updateChatMe(chat.id, chat.me);
     renderTimelineWindow();
   });
 
@@ -5078,6 +5338,34 @@
       closeSearch();
     }
   });
+
+  // Restore saved chats from IndexedDB on startup
+  (async function restorePersistedChats() {
+    try {
+      const saved = await ChatStorage.loadAllChats();
+      if (!saved.length) return;
+      // Avoid duplicating if the user already imported a chat while loading
+      const existingIds = new Set(state.chats.map(c => c.id));
+      for (const chat of saved) {
+        if (!existingIds.has(chat.id)) state.chats.push(chat);
+      }
+      state.chats.sort((a, b) => b.lastTs - a.lastTs);
+      renderSidebar();
+      if (!state.activeChatId) {
+        let lastId = null;
+        try { lastId = localStorage.getItem('wa_viewer_active_chat'); } catch (_) {}
+        const target = saved.find(c => c.id === lastId) || state.chats[0];
+        if (target && !IS_LOW_MEM) {
+          selectChat(target.id);
+        } else if (lastId && saved.some(c => c.id === lastId)) {
+          // On phones, reopen the last active chat automatically
+          selectChat(lastId);
+        }
+      }
+    } catch (err) {
+      console.warn('Could not restore saved chats:', err);
+    }
+  })();
 })();
 </script>
 </body>
